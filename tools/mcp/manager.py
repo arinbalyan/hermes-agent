@@ -279,7 +279,12 @@ def _register_saved_tools(name: str, config: dict) -> bool:
         entry = _schema._load_all().get(name)
     if not isinstance(entry, dict) or entry.get("fingerprint") != _schema.config_fingerprint(config):
         return False
-    return bool(_registration._register_from_cache_sync(name, config, entry))
+    with _registration.saved_tools_lock:
+        with _store.lock:
+            server = _store.servers.get(_server_key(name))
+        if server is not None and server.session is not None:
+            return True  # it answered after all
+        return bool(_registration._register_from_cache_sync(name, config, entry))
 
 
 def offer_saved_tools() -> list[str]:
@@ -290,12 +295,11 @@ def offer_saved_tools() -> list[str]:
     with _models.profile_registration_scope():
         scope = _models._mcp_registry_scope()
         for name, config in sorted(_config._filter_suspicious_mcp_servers(_enabled_configs()).items()):
-            with _registration.saved_tools_lock:
-                with _store.lock:
-                    key = _resolve_server_key(name, scope, current=False)
-                    answered = (key in _store.servers or key in _store.lazy_configs or key in _store.connect_errors)
-                if not answered and not _register_saved_tools(name, config):
-                    without.append(name)
+            with _store.lock:
+                key = _resolve_server_key(name, scope, current=False)
+                answered = (key in _store.servers or key in _store.lazy_configs or key in _store.connect_errors)
+            if not answered and not _register_saved_tools(name, config):
+                without.append(name)
     return without
 
 
@@ -310,8 +314,14 @@ def _connect_in_background(server_name: str) -> None:
         _saved_retry_at[key] = now + _SAVED_RETRY_INTERVAL_SEC
         if key not in _store.connect_retry_identity:
             _store.connect_retry_after.pop(key, None)
+
+    def reconnect() -> None:
+        from tools.mcp.auth import suppress_interactive_oauth  # health: allow PLC0415 -- avoid manager<->auth cycle
+        with suppress_interactive_oauth():  # nobody waits for it: it must not open a sign-in
+            _ensure_lazy_server_connected(server_name)
+
     threading.Thread(target=contextvars.copy_context().run,  # health: allow HX012 -- runs in the caller's context
-                     args=(_ensure_lazy_server_connected, server_name),
+                     args=(reconnect,),
                      name=f"mcp-reconnect-{server_name}", daemon=True).start()
 
 
@@ -352,7 +362,7 @@ def _note_connect_success(name: str) -> None:
 
 def _adopt_server(name: str, server: _conn.MCPServerTask) -> None:
     """Publish *server* into ``_servers`` under the connecting scope's key (under ``_lock``)."""
-    with _store.lock:
+    with _registration.saved_tools_lock, _store.lock:
         key = _server_key(name)
         _store.servers[key] = server
         _store.scope_keys[key] = _models._mcp_registry_scope()
@@ -572,28 +582,35 @@ async def _discover_all(new_servers: dict[str, dict]) -> None:
     cap = _discovery_connect_concurrency()
     semaphore = asyncio.Semaphore(cap) if cap > 0 else None
 
-    async def _connect_bounded(name: str, cfg: dict):
-        if semaphore is None:
-            return await _discover_and_register_server(name, cfg)
-        async with semaphore:
-            return await _discover_and_register_server(name, cfg)
-
-    results = await asyncio.gather(
-        *(_connect_bounded(name, cfg) for name, cfg in new_servers.items()),
-        return_exceptions=True)
-    for name, result in zip(new_servers, results):
-        if isinstance(result, BaseException):
-            command = new_servers.get(name, {}).get("command")
-            message = _note_connect_failure(name, result, new_servers.get(name))
-            logger.warning("Failed to connect to MCP server '%s'%s: %s%s",
-                           name, f" (command={command})" if command else "", message,
-                           _stderr_tail_note(name))
-            if not any(_errors._is_auth_error(node) or isinstance(node, _errors.McpCredentialsRejectedError)
-                       for node in _errors._iter_exception_nodes(result)):  # those answered: the user has to act
-                with _registration.saved_tools_lock:
-                    _register_saved_tools(name, new_servers[name])
+    async def _connect(name: str, cfg: dict) -> None:
+        """One server, its outcome recorded as soon as it is known: a sibling can take a minute longer."""
+        try:
+            async with semaphore or contextlib.nullcontext():
+                await _discover_and_register_server(name, cfg)
+        except BaseException as exc:
+            if isinstance(exc, asyncio.CancelledError) and getattr(asyncio.current_task(), "cancelling", lambda: 1)():
+                raise  # most likely the whole pass was stopped; if not, it is recorded below
+            await _record_failed_connect(name, cfg, exc)
         else:
             _note_connect_success(name)
+
+    results = await asyncio.gather(
+        *(_connect(name, cfg) for name, cfg in new_servers.items()), return_exceptions=True)
+    for (name, cfg), result in zip(new_servers.items(), results):
+        if isinstance(result, BaseException):
+            await _record_failed_connect(name, cfg, result)
+
+
+async def _record_failed_connect(name: str, cfg: dict, exc: BaseException) -> None:
+    command = cfg.get("command")
+    message = _note_connect_failure(name, exc, cfg)
+    logger.warning("Failed to connect to MCP server '%s'%s: %s%s", name,
+                   f" (command={command})" if command else "", message, _stderr_tail_note(name))
+    if any(_errors._is_auth_error(node) or isinstance(node, _errors.McpCredentialsRejectedError)
+           for node in _errors._iter_exception_nodes(exc)):
+        return  # it answered: the user has to act
+    if (await asyncio.to_thread(_enabled_configs)).get(name) == cfg:  # not disabled or changed meanwhile
+        _register_saved_tools(name, cfg)
 
 
 def _run_discovery_pass(new_servers: dict[str, dict]) -> None:

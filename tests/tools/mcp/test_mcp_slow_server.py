@@ -100,6 +100,27 @@ def test_a_chat_started_without_a_new_server_gets_its_tools_on_reload_only() -> 
         assert WRITE in json.dumps(agent.tools)
 
 
+def test_a_refused_server_keeps_its_saved_tools_while_another_one_hangs() -> None:
+    port = _saved_by_a_first_run()
+    with _silent() as silent:
+        config = {name: {"url": f"http://127.0.0.1:{p}/mcp", "trust": "full"}
+                  for name, p in (("shop", port), ("stuck", silent))}
+        (get_hermes_home() / "config.yaml").write_text(json.dumps({"mcp_servers": config}), encoding="utf-8")
+        _new_chat()
+        wait_until(lambda: WRITE in registry.get_tool_names_for_toolset("mcp-shop"), timeout=30.0,
+                   what="the refused server's saved tools")
+        assert mcp_startup.mcp_discovery_in_flight()
+        (get_hermes_home() / "config.yaml").write_text("{}", encoding="utf-8")
+
+
+def test_a_one_shot_run_keeps_its_own_longer_limit(monkeypatch) -> None:
+    monkeypatch.setattr(mcp_startup, "_resolve_discovery_timeout", lambda *_a, single_query=False: 15.0 if single_query else 1.5)
+    assert mcp_startup._answer_limit() == 1.5
+    resumed = SimpleNamespace(source="cli", request_json=json.dumps({"turn_v1": {"finite": True}}))
+    monkeypatch.setattr("gateway.session_policy.active_policy", lambda: resumed)
+    assert mcp_startup._answer_limit() == 15.0
+
+
 def test_saved_tools_go_with_their_server_and_when_it_answers() -> None:
     port = _saved_by_a_first_run()
     discover_mcp_tools()  # refused: its saved tools stand in

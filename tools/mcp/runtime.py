@@ -632,11 +632,12 @@ def shutdown_mcp_servers(*, scope: Optional[str] = None, names: Optional[set] = 
 def _forget_saved_tools(scope: Optional[str], names: Optional[set], *, every_scope: bool) -> None:
     """Drop the tools that stand in for servers which have not answered: their server may be gone from the config."""
     from tools.mcp import manager as _discovery  # health: allow PLC0415 -- avoid discovery<->runtime cycle
-    with _store.lock:
-        keys = [key for key in _store.lazy_configs if not _discovery._is_lazy(key)
-                and (every_scope or _key_scope(key) == scope) and (names is None or _key_name(key) in names)]
-    for key in keys:
-        _discovery._forget_lazy_server(key)
+    with _discovery._registration.saved_tools_lock:
+        with _store.lock:
+            keys = [key for key in _store.lazy_configs if not _discovery._is_lazy(key)
+                    and (every_scope or _key_scope(key) == scope) and (names is None or _key_name(key) in names)]
+        for key in keys:
+            _discovery._forget_lazy_server(key)
 
 
 def _take_reapable_pids(include_active: bool, server_name: Optional[str]) -> tuple[dict[int, str], dict[int, int], dict[int, int]]:

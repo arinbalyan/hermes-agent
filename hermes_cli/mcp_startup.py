@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import sys
 import threading
@@ -350,6 +351,28 @@ def settle_boot_mcp_discovery(on_status: Callable[[str], None], *, unattended: b
     return True, _offer_saved_tools() if still_running else []
 
 
+def _is_one_shot_turn() -> bool:
+    """``hermes -q`` / ``-z``, a resumed chat's included: no second turn in which a late server could still be used."""
+    try:
+        from gateway.session_finite import finite_turn_required
+        from gateway.session_policy import active_policy
+        finite, policy = finite_turn_required(), active_policy()
+        if finite is None and policy is not None:  # as agent/prompt_caching.py: before the turn context is bound
+            finite = json.loads(policy.request_json).get("turn_v1", {}).get("finite", policy.source == "oneshot")
+        return finite is True
+    except Exception:
+        logging.getLogger(__name__).debug("one-shot check failed", exc_info=True)
+        return False
+
+
+def _answer_limit() -> float:
+    """How long the agent about to be built waits for its servers: the user's own longer limit wins."""
+    limits = [_ANSWER_LIMIT_S, _resolve_discovery_timeout(None)]
+    if _is_one_shot_turn():
+        limits.append(_resolve_discovery_timeout(None, single_query=True))
+    return max(limits)
+
+
 def _current_home_thread() -> Optional[threading.Thread]:
     """Discovery thread for the profile home the caller is scoped to, if any."""
     return _mcp_discovery_thread.get(hermes_home_key())
@@ -444,7 +467,7 @@ def interrupt_boot_mcp_discovery() -> None:
 def wait_for_boot_mcp_discovery(on_status: Callable[[str], None], stopped: Callable[[], bool] = lambda: False,
                                 *, unattended: bool = False) -> bool:
     """Before an agent fixes its tool list: wait until this profile's own first discovery has finished,
-    ahead of any profile queued before it, for ``_ANSWER_LIMIT_S`` at most. False when the caller must not go
+    ahead of any profile queued before it, for ``_answer_limit`` at most. False when the caller must not go
     on: *stopped* ended its wait (not the discovery others share), or the gateway is stopping. No-op once
     discovery is done, and outside a gateway.
 
@@ -460,7 +483,7 @@ def wait_for_boot_mcp_discovery(on_status: Callable[[str], None], stopped: Calla
     if thread is None:
         return not boot.interrupted
     notice_at = time.monotonic() + _WAIT_NOTICE_AFTER_S
-    give_up_at = float("inf") if unattended else boot.started + max(_ANSWER_LIMIT_S, _resolve_discovery_timeout(None))
+    give_up_at = float("inf") if unattended else boot.started + _answer_limit()
     while thread.is_alive() and time.monotonic() < give_up_at:
         # A background build has no agent to interrupt while discovery waits for a lock.
         if boot.interrupted or stopped():

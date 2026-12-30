@@ -677,7 +677,11 @@ def restore_agent_tool_prefix(agent, saved) -> bool:
     if left_out:
         agent._mcp_left_out = frozenset(left_out)
         held |= {name for toolset in _left_out_toolsets(agent) for name in registry.get_tool_names_for_toolset(toolset)}
-        held |= _frozen_tool_names(set())  # nor the Tool Search bridge they alone would bring in
+        if (bridge := _frozen_tool_names(set())) & fresh.keys():  # nor the Tool Search bridge, if they alone need it
+            from tools.schemas import get_tool_definitions  # health: allow PLC0415 -- as in refresh_agent_mcp_tools
+            held |= bridge - {_def_name(t) for t in get_tool_definitions(
+                enabled_toolsets=getattr(agent, "enabled_toolsets", None), quiet_mode=True,
+                disabled_toolsets=[*(getattr(agent, "disabled_toolsets", None) or ()), *_left_out_toolsets(agent)])}
     if pinned_here:  # same conversation: the synthesized bridge keeps its slot, as in _merge_preserving_prefix
         from session_rules.tool_call_entries import BRIDGE_TOOL_NAMES
         carried |= {_def_name(d) for d in pinned_defs if _def_name(d) in BRIDGE_TOOL_NAMES}

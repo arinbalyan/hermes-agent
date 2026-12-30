@@ -1540,13 +1540,14 @@ def _register_server_tools(name: str, server: "MCPServerTask", config: dict) -> 
         elif manifest != frozen:
             raise AuthorityRefusal('acp_mcp_schema_changed')
         server._editor_frozen_manifest = frozen
-    registered = _register_candidates(
-        name, _resolve_name_collisions(name, candidates),
-        check_fn=_make_check_fn(name), scope=lambda: _models._server_registry_scope(key), lazy=False, key=key,
-        execution_timeout=config.get("timeout"))
+    with saved_tools_lock:
+        registered = _register_candidates(
+            name, _resolve_name_collisions(name, candidates),
+            check_fn=_make_check_fn(name), scope=lambda: _models._server_registry_scope(key), lazy=False, key=key,
+            execution_timeout=config.get("timeout"))
+        _settle_saved_tools(name, key, registered)
     if registered and not (_models._server_registry_scope(key) or '').startswith('editor-session:'):
         _write_schema_cache(name, server, config, should_register)
-    _settle_saved_tools(name, key, registered)
     return registered
 
 
@@ -1909,7 +1910,8 @@ def _register_from_cache_sync(name: str, config: dict, entry: dict) -> list[str]
                  and row.get("handler_key") in _UTILITY_CAPABILITY_ATTRS and _utility_enabled(row["handler_key"], config)]
     candidates += _utility_candidates(name, utilities, tool_timeout)
     registered = _register_candidates(
-        name, candidates, check_fn=_make_check_fn(name), scope=_models._mcp_registry_scope, lazy=True,
+        name, _resolve_name_collisions(name, candidates), check_fn=_make_check_fn(name),
+        scope=_models._mcp_registry_scope, lazy=True,
         execution_timeout=config.get("timeout"))
     if registered:
         with _store.lock:

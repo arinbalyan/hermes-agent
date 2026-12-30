@@ -720,7 +720,8 @@ mcp_single_query_discovery_timeout: 15    # one-shot `hermes -q` / `hermes -z` r
 In an interactive session a server that misses that window still gets its tools registered and picked up
 between turns. A one-shot run has only one turn, so it waits longer by default. A gateway starts serving
 before its MCP servers have connected. A chat waits at most 5 seconds for them, counted from when they
-started to connect (longer if you set `mcp_discovery_timeout` above 5). A server that has not answered by
+started to connect (longer if you set `mcp_discovery_timeout` above 5); a one-shot run waits up to
+`mcp_single_query_discovery_timeout`. A server that has not answered by
 then is listed with the tools of its last successful connection: a call to it fails at once and says the
 server is unreachable, and works as soon as the server is back. A server that never connected before is left
 out of that chat and Hermes says so; a new chat or `/reload mcp` adds it. Scheduled jobs wait until every
